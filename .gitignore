@@ -1,0 +1,17 @@
+# Strictly block clinical imagery, model weights, and build caches (IRB 2023-S-454)
+*visual*
+fig8_*
+fig9_*
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+.build_cache/
+*.log
+*.blg
+*.aux
+*.bbl
+*.out
+__pycache__/
+.DS_Store
+Thumbs.db

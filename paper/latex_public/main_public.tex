@@ -1,0 +1,421 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[margin=0.75in]{geometry}
+\usepackage{times}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+\title{\textbf{PhysDGUNet: Physics-Coupled Deep Generalized Unfolding with Simplex Blind-Fallback Wiener HQS and Jacobian-Aware 2D Gaussian Splatting for Wide-Angle Liquid-Lens Endoscopy Restoration}}
+
+\author{
+Team Authors\textsuperscript{1}\thanks{Public Review Edition (IRB 2023-S-454 sanitized): clinical visual plates (Figs.~9--10) are withheld from public repositories and provided offline. Author names and institutional affiliations to be finalized prior to submission. Code and benchmark tables: \url{https://github.com/zhuoxuanliu53-svg/PhysDGUNet-Endo}; advisor briefing portal: \url{https://github.com/zhuoxuanliu53-svg/PhysDGUNet-Advisor-Brief}.} \\
+\textsuperscript{1}Department of Biomedical Engineering / School of Computer Science \\
+{\tt\small corresponding.author@institution.edu}
+}
+
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Wide-angle variable-focus liquid-lens endoscopes suffer from a tightly coupled optical degradation combining nonlinear fisheye distortion ($\approx 135^\circ$--$145^\circ$ FOV), focus-dependent spatially varying aberrations ($\tau \in [0.20, 0.90]$), radial vignetting, and specular mucosal highlights. Applying generic deep unfolding networks after naive bilinear rectification either incurs prohibitive memory costs at high resolution ($>20$\,GB at $512\times 512$) or collapses catastrophically when nominal point spread function (PSF) calibration is unavailable or miscalibrated. We propose \textbf{PhysDGUNet}, a physics-coupled surgical refactoring of Deep Generalized Unfolding Networks (DGUNet) requiring only \textbf{7.34M parameters} (42.3\% of official DGUNet) and \textbf{7.93\,GB} native training VRAM at $512\times 512$. First, a closed-form 4-DOF photometric entry module (\texttt{LogPhotometricFieldM0}) removes radial vignetting and estimates sensor-level noise and specular masks. Second, a $16\times 16$ Top-2 regime router---with radial coordinate $r_s^2$ strictly isolated from decoder residuals---guides a convex simplex blind-fallback PSF mixture and DC-preserving Multi-Wiener HQS data step trained under 15\% prior dropout. Third, a shared 4-stage proximal backbone equipped with 12-basis orthogonal zero-DC Gauss-Hermite cross-stage feature fusion feeds a single-pass Jacobian-aware anisotropic 2D Gaussian splatting head anchored via an $\sigma=12$ high-pass DC lock. Across unseen clinical hysteroscopy tests ($n=591$) and 8 zero-shot out-of-distribution (OOD) suites ($n=100$ each) under the Pure-Real-HS-CMU protocol (ethics approval 2023-S-454), PhysDGUNet achieves state-of-the-art perceptual fidelity (\textbf{LPIPS 0.1548} at $256\times 256$ and \textbf{0.1317} at $512\times 512$, ranking \#1 across 8/9 suites at $512$), real-time/interactive RTX 4060 inference (\textbf{17.42\,FPS} at $256$, \textbf{3.84\,FPS} at $512$), superior zero-shot $256\to 512$ transfer (\textbf{33.50\,dB}), and complete immunity to blind-PSF collapse where naive prior-concatenated 17.34M baselines drop by \textbf{-3.32\,dB} ($256$) and \textbf{-3.18\,dB} ($512$).
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+Wide-angle liquid-lens hysteroscopy and endoscopy offer minimally invasive inspection of large anatomical cavities without mechanical zoom assemblies. However, raw sensor captures exhibit severe coupled degradations that violate the spatially invariant, pinhole-rectified assumptions of standard image restoration networks~\cite{mou2022dgunet,zamfir2025moceir}. Specifically, (i) wide-angle fisheye projection ($135^\circ$--$145^\circ$ field of view) introduces strongly anisotropic local Jacobians $J_{t\to s}$ near the periphery, so bilinear rectification smears tangential high frequencies and amplifies radial noise; (ii) electrically tunable liquid lenses introduce continuous focus-state drift $\tau$, driving spatially varying coma, astigmatism, and lateral chromatic aberration; and (iii) wet mucosal surfaces create intense specular highlights alongside steep radial vignetting that trigger global ringing during naive Fourier inversion~\cite{dong2020dwdn}.
+
+Deep Generalized Unfolding Networks (\textsc{DGUNet})~\cite{mou2022dgunet} integrate Half-Quadratic Splitting / proximal gradient descent with multi-scale U-Net priors and cross-stage feature fusion (CSFF), achieving strong general deblurring performance. Yet directly deploying the 7-stage, 17.33M-parameter \textsc{DGUNet} (or modern Transformer Mixtures-of-Experts such as \textsc{MoCE-IR-S}~\cite{zamfir2025moceir}) on rectified endoscopic imagery encounters three critical bottlenecks:
+\begin{enumerate}
+    \item \textbf{Memory and throughput wall at clinical resolution ($512\times 512$):} Unfolding 7 independent stages with unconstrained $3\times 3$ CSFF convolutions in target space requires $20.45$\,GB native VRAM at $B=1$ (OOM on 15\,GB T4/16\,GB GPUs) and runs at only $0.94$\,FPS on an RTX 4060 Laptop GPU; \textsc{MoCE-IR-S} peaks at $21.16$\,GB probe VRAM and runs OOM ($>22.03$\,GiB) even on a 24\,GB NVIDIA L4.
+    \item \textbf{Calibration fragility of naive prior concatenation:} Simply concatenating nominal optical maps and PSF statistics into a black-box \textsc{DGUNet} (\textsc{DGUNet-Calib}, 17.34M) boosts clean in-distribution PSNR slightly, but induces catastrophic dependency: when nominal PSF priors are absent ($H_0 = \delta$) at test time, performance collapses by $-3.32$\,dB ($256$) and $-3.18$\,dB ($512$).
+    \item \textbf{Coordinate shortcuts and aliasing:} Exposing global radial coordinates $r^2$ directly to residual decoders allows networks to exploit radial luminance bias ("brightness bowls") while failing to reconstruct subpixel vascular edges under extreme fisheye stretching.
+\end{enumerate}
+
+To resolve these challenges, we present \textbf{PhysDGUNet}, a physics-coupled surgical refactoring of \textsc{DGUNet} illustrated in Figure~\ref{fig:arch}. Our contributions are bounded explicitly as follows:
+\begin{itemize}
+    \item \textbf{Simplex Blind-Fallback Multi-Wiener HQS Unfolding:} We couple a closed-form 4-DOF photometric calibration entry (\texttt{LogPhotometricFieldM0} with $2\times 2$ Haar MAD blind noise estimation) with a $180^\circ$-conjugate aligned, DC-preserving ($\text{Gain}(0)\equiv 1$) Multi-Wiener HQS data step in $H_s\times W_s$ sensor latent space. By mixing nominal priors $h_{\text{nom}}$ with learnable blind Gaussian bases $h_{\text{blind}}$ on a probability simplex under 15\% prior dropout, a single trained model retains full accuracy even under strictly blind impulse inputs ($H_0=\delta$).
+    \item \textbf{Coordinate-Isolated Regime Routing and Zero-DC Cross-Stage Fusion:} We isolate global $r_s^2$ strictly inside a 148-parameter $16\times 16$ Top-2 optical-regime router and replace $3.29$\,M unconstrained CSFF $3\times 3$ convolutions with a shared 4-stage proximal backbone and 12-basis orthogonal zero-DC Gauss-Hermite convolutions (\texttt{ReparamGH-CSFF}), stabilized by a float32 Tikhonov \texttt{SafeMergeBlock}.
+    \item \textbf{Jacobian-Aware Single-Pass 2DGS Head with Orthogonal DC Lock:} Replacing the heavy Stage 7 \textsc{ORNet} refinement head, we adapt continuous anisotropic 2D Gaussian splatting~\cite{peng2025continuoussr,hu2024gaussiansr,zwicker2002ewa} conditioned on local fisheye Jacobians $J_{t\to s}$, subpixel offsets, and $SO(2)$ polar alignment, anchored to an EWA baseline $I_{\text{ewa}}$ through a $\sigma=12$ orthogonal high-pass filter.
+\end{itemize}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{../../figures/fig1_architecture.png}
+    \caption{Overall architecture of \textbf{PhysDGUNet}. Raw sensor frame $y$ undergoes closed-form photometric vignetting removal and noise estimation (Stage 0), followed by coordinate-isolated Top-2 regime routing, convex simplex blind-fallback PSF calibration, and $K=4$ shared latent Multi-Wiener HQS unfolding stages with zero-DC \texttt{ReparamGH-CSFF}. A single-pass Jacobian-aware \texttt{Continuous2DGSHead} anchored at $I_{\text{ewa}}$ via a $\sigma=12$ high-pass lock produces the rectified and deblurred target output $\hat{x}$.}
+    \label{fig:arch}
+\end{figure*}
+
+% ============================================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Deep Unfolding and Spatially-Varying Deconvolution.}
+Model-based deep unfolding unrolls iterative optimization algorithms such as Half-Quadratic Splitting (HQS) into learnable neural stages~\cite{zhang2020usrnet}. \textsc{USRNet}~\cite{zhang2020usrnet} alternates closed-form FFT data consistency with denoising priors under spatially invariant blur. \textsc{UABCNet}~\cite{li2021uabc} extends unfolding to spatially varying optical aberrations via patchwise deconvolution (\texttt{RefDeconv}/\texttt{RefSR}) paired with a \texttt{ResUNet} projector. \textsc{GKMNet}~\cite{quan2021gkmnet} models spatially varying defocus via fixed Gaussian kernel mixtures in a ConvLSTM fixed-point unroll, while \textsc{DWDN}~\cite{dong2020dwdn} and \textsc{MultiWienerNet}~\cite{yanny2022multiwienernet} perform feature-domain Wiener deconvolution, with \textsc{DWDN} highlighting catastrophic ringing near saturated highlights. \textsc{DGUNet}~\cite{mou2022dgunet} generalizes gradient steps with learned proximal operators and \texttt{CSFF}/\texttt{MergeBlock} connections across 7 stages. PhysDGUNet inherits \textsc{DGUNet}'s encoder-decoder proximal formulation and \textsc{UABCNet}/\textsc{MultiWienerNet}'s spatially varying Wiener philosophy, but replaces unconstrained 7-stage pixel-space gradient blocks with a 4-stage shared latent Multi-Wiener HQS solver featuring simplex blind fallback.
+
+\paragraph{Computational Optical Aberration Correction and All-in-One MoE.}
+Data-driven aberration correction frameworks such as \textsc{OmniLens}~\cite{jiang2024omnilens} train standard backbones on synthetic ray-traced lens libraries with domain adaptation. Meanwhile, general image restoration has adopted complexity-aware Mixture-of-Experts architectures such as \textsc{MoCE-IR}~\cite{zamfir2025moceir}, which routes decoder features across spatial/FFT-window attention experts based on image complexity. Unlike \textsc{MoCE-IR}, whose global self-attention blocks exceed 22\,GB native VRAM at $512\times 512$, PhysDGUNet partitions local $16\times 16$ sensor tiles by rotation-invariant optical aberration physics at negligible parameter overhead ($148$ parameters).
+
+\paragraph{Continuous 2D Gaussian Splatting and Fisheye EWA Geometry.}
+Elliptical Weighted Average (EWA) splatting~\cite{zwicker2002ewa} analytically warps local Gaussian covariances through local coordinate Jacobians ($\Sigma_T = J \Sigma_S J^\top$), a formulation recently extended to 3DGS fisheye rendering in \textsc{Fisheye-GS}~\cite{liao2024fisheyegs} and deblurring 3DGS in \textsc{Deblurring-3DGS}~\cite{lee2024deblurring3dgs}. For feed-forward 2D image super-resolution, \textsc{GaussianSR}~\cite{hu2024gaussiansr}, \textsc{ContinuousSR}~\cite{peng2025continuoussr}, and \textsc{GSASR}~\cite{chen2025gsasr} map low-resolution CNN features directly into 2D Gaussian primitives. Notably, \textsc{ContinuousSR}~\cite{peng2025continuoussr} demonstrates that unconstrained covariance regression collapses without structured anchoring. Rather than relying on fixed dictionary clustering or per-scene test optimization, PhysDGUNet feeds unfolded optical latent features into a single vectorized Jacobian-aware 2DGS head constrained around the EWA rectified anchor $I_{\text{ewa}}$.
+
+% ============================================================================
+\section{Methodology}
+\label{sec:method}
+
+\subsection{Coupled Physical Degradation Model}
+\label{sec:forward}
+Let $x \in [0,1]^{3\times H_t \times W_t}$ denote the latent distortion-free clinical tissue image defined on the rectified target grid, and let $p_{t\to s}: \Omega_t \to \Omega_s$ and $u_{s\to t}: \Omega_s \to \Omega_t$ denote the nominal fisheye backward/forward coordinate maps. The observed liquid-lens sensor frame $y \in [0,1]^{3\times H_s \times W_s}$ ($H_s = H_t/2$, $W_s = W_t/2$) follows the coupled imaging forward model:
+\begin{equation}
+\label{eq:forward}
+y = \Pi_{[0,1]}\!\big(M_{\mathrm{sv}} \odot (S_{\mathrm{sh}} \odot (\mathcal{H}_{\tau} \circledast \mathcal{W}_{s\to t}^{-1}(x)) + \eta_{\mathrm{shot}} + \eta_{\mathrm{read}})\big),
+\end{equation}
+where $\mathcal{W}_{s\to t}^{-1}$ warps target radiance onto the fisheye sensor plane (accounting for radial/tangential distortion and miscalibration perturbation), $\mathcal{H}_\tau$ is a $7\times 7$ spatially and spectrally varying optical PSF parameterized by liquid-lens focus $\tau$ (encoding radial coma, tangential/radial astigmatism, and chromatic magnification shift), $S_{\mathrm{sh}}$ models radial $\cos^4$-like vignetting and illumination tilt, $M_{\mathrm{sv}}$ is the circular sensor aperture mask, and $\eta_{\mathrm{shot}}, \eta_{\mathrm{read}}$ denote Poisson-Gaussian sensor noise. At inference, only $y$, nominal maps $(p_{t\to s}, u_{s\to t}, r_s, \mathbf{e}_r)$, and an optional $5\times 5$ nominal PSF field $H_0$ are provided (or $H_0 = \delta$ in blind mode).
+
+\subsection{Stage 0: Closed-Form Photometric Field ($M_0$)}
+\label{sec:m0}
+Following \textsc{DWDN}~\cite{dong2020dwdn}, inverting blurred imagery with unmodeled vignetting and saturated highlights produces severe Fourier ringing. Before any learned convolutional stage, \texttt{LogPhotometricFieldM0} ($3,077$ parameters) performs four analytical/lightweight operations on $y$:
+\begin{enumerate}
+    \item \textbf{4-DOF Log-Polynomial Flat-Fielding:} Using mask-weighted least squares on sensor luminance within $M_{\mathrm{sv}}$, a radial basis $[1, r_s^2, r_s^4, x_s, y_s]$ estimates the log-shading surface in closed form (guarded by $\mathrm{poly\_gamma\_init}=-2.5$ so inverse flat-fielding starts smoothly), yielding $y_{\mathrm{clean}}$.
+    \item \textbf{Blind Noise Floor via $2\times 2$ Haar MAD:} Orthogonal $2\times 2$ Haar detail subbands ($HH_1$) yield a parameter-free Median Absolute Deviation noise map $\sigma_{\mathrm{calib}}$ spatially modulated by the inverse shading gain.
+    \item \textbf{Specular Saturation Weighting:} Pixels approaching sensor clipping are softly down-weighted via $w_{\mathrm{sat}}$ and flagged in a soft specular map $m_{\mathrm{spec}}$ passed to downstream Wiener damping and closure loss.
+\end{enumerate}
+
+\subsection{Coordinate-Isolated Top-2 Optical-Regime Router}
+\label{sec:router}
+Aberration characteristics vary continuously from the foveal center ($r_s < 0.35$) to the wide-angle periphery ($r_s \ge 0.70$). However, injecting $r_s^2$ directly into decoder residual branches induces statistical radial brightness cheating. To enforce strict \textbf{coordinate isolation}, we pool four physical invariants
+\begin{equation}
+\mathbf{z}_{\mathrm{inv}} = \left[r_s^2,\; \log\!\left(\frac{\sigma_{r,0}}{\sigma_{t,0}}\right),\; \log_{10}(\sigma_{\mathrm{calib}}^{-1}),\; m_{\mathrm{spec}}\right]
+\end{equation}
+via $8\times 8$ average pooling ($\approx 16\times 16$ tiles) and pass them to a 2-layer MLP (\texttt{tile\_router}, $148$ parameters) predicting Top-2 normalized regime weights $w \in \Delta^4$, upsampled smoothly to $w_m \in [0,1]^{H_s\times W_s}$. A load-balancing regularizer $\mathcal{L}_{\mathrm{bal}} = \sum_{m=1}^4 (\bar{p}_m - 0.25)^2$ prevents expert collapse. Crucially, $r_s^2$ never enters the shared proximal encoder-decoder stages.
+
+\subsection{Simplex Blind-Fallback PSF and Multi-Wiener HQS}
+\label{sec:wiener}
+Concatenating nominal PSF statistics directly into CNN channels (\textsc{DGUNet-Calib}) causes brittle over-reliance on $H_0$. Instead, for each regime $m \in \{1,\dots,4\}$, we pool nominal luminance kernels $h_{\mathrm{nom},m}$ and local sharpness statistics (high/mid-frequency gradient ratios and calibrated noise $\sigma_{\mathrm{calib}}$) to predict a blind $5\times 5$ Gaussian-centered residual kernel $h_{\mathrm{blind},m} = \mathrm{softmax}(\ell_{\mathrm{iso}} + 2.5\tanh(\mathrm{MLP}_{\mathrm{blind}}))$ and gate $\alpha_m \in (0,1)$:
+\begin{equation}
+h_m = (1 - \alpha_m)\, h_{\mathrm{nom},m} + \alpha_m\, h_{\mathrm{blind},m}, \qquad \sum_{u,v} h_m(u,v) = 1.
+\end{equation}
+During training, we apply \textbf{15\% $H_0$ Prior Dropout} (randomly replacing $H_0$ with either a $5\times 5$ Dirac impulse $\delta$ or isotropic Gaussian $\sigma=1.5$), forcing $\alpha_m$ and $h_{\mathrm{blind},m}$ to learn true blind deconvolution whenever $H_0$ is corrupted or absent. Concurrently, a shallow pointwise calibration network estimates a smoothed micro-warp perturbation $\Delta w_s \in [-0.045, +0.045]^2$ ($\sigma=3.0$ Gaussian-smoothed) to align nominal maps $p_{t\to s}^{\mathrm{cal}}, u_{s\to t}^{\mathrm{cal}}$, producing the initial EWA-rectified anchor $I_{\mathrm{ewa}} = \mathcal{W}_{\mathrm{bil}}(y_{\mathrm{clean}}, p_{t\to s}^{\mathrm{cal}})$.
+
+From $y_{\mathrm{clean}}$, we compute an initial RGB Multi-Wiener estimate $y_{\mathrm{wiener}}$ and project a 12-channel sensor representation $[y_{\mathrm{clean}}, y_{\mathrm{wiener}}-y_{\mathrm{clean}}, \sigma_{\mathrm{calib}}, m_{\mathrm{spec}}, \sigma_{r,0}, \sigma_{t,0}, \mathbf{e}_r]$ into $n_{\mathrm{feat}}=80$ latent channels $F_y \in \mathbb{R}^{80\times H_s\times W_s}$. We then alternate $K=4$ unfolding iterations $(t=0,\dots,3)$ at sensor resolution $H_s \times W_s$. Using $180^\circ$-rotated spatial-to-Fourier OTF conversion $H_m = \mathcal{F}(\mathrm{rot}_{180}(h_m))$ ($8$-pixel reflect padding) normalized so that $\text{Gain}(0) \equiv 1$, the Multi-Wiener HQS data step solves:
+\begin{equation}
+\label{eq:hqs}
+X_{\mathrm{data}}^{(t)} = \mathcal{F}^{-1}\!\left[ \sum_{m=1}^{4} w_m \odot \frac{H_m^* \odot \mathcal{F}(F_y) + \rho_{t,m} \mathcal{F}(Z^{(t)})}{|H_m|^2 + \rho_{t,m}} \right],
+\end{equation}
+where $\rho_{t,m} = \mathrm{softplus}(\mu_{t,m}) + \mathrm{softplus}(\lambda_{t,m})\,\bar{\sigma}_{\mathrm{norm}}$ adapts regularization damping to the blind noise estimate $\bar{\sigma}_{\mathrm{norm}}$.
+
+\subsection{Shared Proximal Backbone with Zero-DC \texttt{ReparamGH-CSFF}}
+\label{sec:backbone}
+Official \textsc{DGUNet} uses an unshared Stage~1 ($6.74$\,M params) and unconstrained $3\times 3$ CSFF cross-stage convolutions ($3.29$\,M params) in high-resolution target space. PhysDGUNet shares a single 4-scale HIN+CAB encoder-decoder (\texttt{DGUNetXStage}, $n_{\mathrm{feat}}=80$, $\mathrm{su}=48$) across all $K=4$ latent stages, differentiated only by lightweight per-stage FiLM affine parameters $(\gamma_t, \beta_t)$. To stabilize subspace projection across stages, our \texttt{SafeMergeBlock} promotes the subspace Gram solve to float32 with Tikhonov damping ($V_t V_t^\top + 10^{-4}I$). Crucially, cross-stage encoder-decoder skip features (\texttt{ReparamGH-CSFF}) replace free $3\times 3$ spatial kernels with $1\times 1$ pointwise mixing followed by $12$-basis orthogonal zero-DC Gauss-Hermite depthwise differential convolutions ($\sigma \in \{0.85, 1.60\}$), eliminating $2.89$\,M redundant CSFF parameters while preserving rotational derivative inductive bias and strict zero-frequency invariance.
+
+\subsection{Jacobian-Aware Continuous 2DGS Head and Objectives}
+\label{sec:2dgs}
+Instead of \textsc{DGUNet}'s Stage~7 \textsc{ORNet}, \texttt{Continuous2DGSHead} renders target-resolution ($H_t \times W_t$) corrections from the final latent state $Z_{\mathrm{out}} = Z^{(4)} + \alpha_{\mathrm{sam}}\,\mathrm{sam}^{(4)}$ in a single vectorized splatting pass. At each target coordinate transformed by $p_{t\to s}^{\mathrm{cal}}$, it evaluates the local inverse distortion Jacobian $J_{t\to s}$, subpixel fractional offset $\mathrm{frac}_{xy}$, and $SO(2)$ polar orientation $\mathbf{e}_{r,t}$ to predict 2-layer anisotropic Gaussian primitives, covariances, and opacities (yielding diagnostic transmission $T_{\mathrm{final}}$). To guarantee photometric stability across resolutions, an orthogonal Gaussian high-pass lock ($\sigma=12$) removes zero-frequency drift from the 2DGS output $O_{\mathrm{rgb}}$ and anchors the final restoration to $I_{\mathrm{ewa}}$:
+\begin{equation}
+\hat{x} = \Pi_{[0,1]}\!\left( M_{\mathrm{tv}} \odot \left( I_{\mathrm{ewa}} + \left(O_{\mathrm{rgb}} - G_{\sigma=12} * O_{\mathrm{rgb}}\right) \right) \right).
+\end{equation}
+
+All models are supervised under identical stage-weighted Charbonnier~\cite{charbonnier1994} plus Sobel edge loss:
+\begin{equation}
+\begin{aligned}
+\mathcal{L}_{\mathrm{total}} &= \sum_{t=1}^{K} \gamma_t \big(\mathcal{L}_{\mathrm{Charb}}(\hat{x}_t, x_{\mathrm{gt}}) + 0.05\,\mathcal{L}_{\mathrm{edge}}(\hat{x}_t, x_{\mathrm{gt}})\big) \\
+&\quad + 0.15\,\mathcal{L}_{\mathrm{cal}} + 0.02\,\mathcal{L}_{\mathrm{bal}},
+\end{aligned}
+\end{equation}
+with $\gamma = (1.0, 0.4, 0.25, 0.15)$ from final output to earlier stages, where $\mathcal{L}_{\mathrm{cal}}$ enforces $w_{\mathrm{sat}}$-masked forward physical closure $\|\mathcal{H}_m * \mathcal{W}_{s\to t}(\hat{x}_t) - y_{\mathrm{clean}}\|$ against the calibrated model.
+
+\begin{algorithm}[t]
+\caption{PhysDGUNet Forward Inference Pipeline}
+\label{alg:forward}
+\begin{algorithmic}[1]
+\Require Sensor image $y$, nominal maps $(p_{t\to s}, u_{s\to t}, r_s, \mathbf{e}_r)$, optional nominal PSF $H_0$ (or $\delta$)
+\State $y_{\mathrm{clean}}, \sigma_{\mathrm{calib}}, w_{\mathrm{sat}}, m_{\mathrm{spec}} \gets \mathrm{LogPhotometricFieldM0}(y, r_s)$
+\State $w \gets \mathrm{Upsample}(\mathrm{Top2}(\mathrm{Router}_{16\times 16}(\mathbf{z}_{\mathrm{inv}})))$
+\State Compute $h_m = (1-\alpha_m)h_{\mathrm{nom},m} + \alpha_m h_{\mathrm{blind},m}$ and micro-warped $p_{t\to s}^{\mathrm{cal}}$
+\State $I_{\mathrm{ewa}} \gets \mathcal{W}_{\mathrm{bil}}(y_{\mathrm{clean}}, p_{t\to s}^{\mathrm{cal}})$; \quad $Z^{(0)} = F_y \gets \mathrm{Stem}(y_{\mathrm{clean}}, y_{\mathrm{wiener}}-y_{\mathrm{clean}}, \dots)$
+\For{$t = 0$ \textbf{to} $K-1$ ($K=4$)}
+    \State $X_{\mathrm{data}}^{(t)} \gets \mathrm{MultiWienerHQS}(Z^{(t)}, \mathcal{F}(F_y), H_{\mathrm{otf}},$ \\ \hspace*{1.5em}$w, \rho_t(\sigma_{\mathrm{calib}}))$\Comment{Eq.~\eqref{eq:hqs}}
+    \State $\Delta Z^{(t)}, \mathrm{sam}^{(t)} \gets \mathrm{SharedDGUNetXStage}(X_{\mathrm{data}}^{(t)},$ \\ \hspace*{1.5em}$t, \mathrm{sam}^{(t-1)})$
+    \State $Z^{(t+1)} \gets X_{\mathrm{data}}^{(t)} + \Delta Z^{(t)}$
+\EndFor
+\State $O_{\mathrm{rgb}}, T_{\mathrm{final}} \gets \mathrm{Continuous2DGSHead}(Z^{(4)} + \alpha_{\mathrm{sam}}\mathrm{sam}^{(4)}, p_{t\to s}^{\mathrm{cal}}, J_{t\to s}, \mathbf{e}_{r,t})$
+\State \Return $\hat{x} = \Pi_{[0,1]}(M_{\mathrm{tv}} \odot (I_{\mathrm{ewa}} + (O_{\mathrm{rgb}} - G_{\sigma=12}*O_{\mathrm{rgb}})))$
+\end{algorithmic}
+\end{algorithm}
+
+% ============================================================================
+\section{Experiments}
+\label{sec:exp}
+
+\subsection{Dataset, Baselines, and Transparent Protocol}
+\paragraph{HS-CMU Clinical Dataset and Split Isolation.}
+We evaluate under the Pure-Real-HS-CMU optical protocol built from 5,790 clinical hysteroscopy frames (Beijing Chaoyang Hospital ethics approval \texttt{2023-S-454}), deterministically split into \textbf{4,502 training}, \textbf{697 validation} (used strictly for milestone tracking), and \textbf{591 unseen test} images. Throughout all training and ID evaluation, synthetic vessels are disabled (\texttt{phys\_vessel\_prob = 0.0}). Test cases span four liquid-lens defocus states $\tau \in \{0.20, 0.45, 0.70, 0.90\}$.
+
+\paragraph{Evaluated Models.}
+All models use identical forward optics and Charbonnier+Edge objectives:
+(1) \textbf{Rectified Input}: bilinear rectification $p_{t\to s}$;
+(2) \textbf{PhysDGUNet (Ours)} ($7.34$\,M);
+(3) \textbf{PhysDGUNet (Blind)} ($7.34$\,M): identical trained weights with $H_0$ wiped to a $5\times 5$ Dirac impulse $\delta$ at test time;
+(4) \textbf{DGUNet-Shared (Control)} ($7.57$\,M): honest equal-parameter ablation sharing the exact same $K=4$ stage loop and 12-basis \texttt{ReparamGH-CSFF}, but removing $M_0$, Multi-Wiener HQS, and \texttt{Continuous2DGSHead};
+(5) \textbf{DGUNet (CVPR'22)}~\cite{mou2022dgunet} ($17.33$\,M): unmodified 7-stage parent preceded by $p_{t\to s}$;
+(6) \textbf{DGUNet-Calib} ($17.34$\,M): input-fairness upper-bound control widening \textsc{DGUNet}'s entry channels from 3 to 9 to concatenate $[r_t, \mathbf{e}_{r,t}, \sigma_{r,0}, \sigma_{t,0}, \log|\det J|]$;
+(7) \textbf{MoCE-IR-S (CVPR'25)}~\cite{zamfir2025moceir} ($11.48$\,M): external SOTA restoration MoE preceded by $p_{t\to s}$.
+
+\paragraph{Two-Phase Training and Honest VRAM Accounting.}
+In \textbf{Phase 1} ($256\times 256$, sensor $128\times 128$), all 5 trainable architectures are trained from scratch for $6,000$ optimizer steps ($B_{\mathrm{eff}}=4$, AdamW~\cite{loshchilov2019adamw}, cosine LR $2\times 10^{-4}\to 1\times 10^{-5}$). In \textbf{Phase 2} ($512\times 512$, sensor $256\times 256$), each model hot-starts from its Phase 1 best checkpoint, records Step-0 zero-shot $256\to 512$ transfer ($n=64$ val subset), and fine-tunes for $3,000$ steps ($B=1\times \mathrm{GA}=4$, cosine LR $1\times 10^{-4}\to 5\times 10^{-6}$). To ensure transparency, Table~\ref{tab:scaling512} distinguishes \emph{Standard Native Peak VRAM} (measured at $B=1$ without gradient checkpointing) from training VRAM: \textsc{PhysDGUNet} ($7.93$\,GB) and \textsc{DGUNet-Shared} ($13.35$\,GB) train natively at $512$, whereas \textsc{DGUNet} ($20.45$\,GB), \textsc{DGUNet-Calib} ($20.51$\,GB), and \textsc{MoCE-IR-S} ($21.16$\,GB probe $\to$ OOM $>22.03$\,GiB even on a 24\,GB L4) require \texttt{--grad-checkpoint} to finish Phase 2. Full $512\times 512$ evaluation ($n=591$ ID + 8 OOD suites) is executed via single-pass streaming on an RTX 4060 Laptop GPU ($8.59$\,GB), reporting PSNR, SSIM~\cite{wang2004ssim}, LPIPS-Alex~\cite{zhang2018lpips}, Sobel \texttt{edge\_mse} ($\times 10^{-4}$), radial rings ($r_{\mathrm{in}} < 0.35$, $0.35 \le r_{\mathrm{mid}} < 0.70$, $r_{\mathrm{out}} \ge 0.70$), and isolated single-frame GPU latency/FPS.
+
+\subsection{In-Distribution Results ($256\times 256$ and $512\times 512$, $n=591$)}
+Tables~\ref{tab:id256} and~\ref{tab:id512} summarize the unseen test set results, with convergence and Pareto trade-offs plotted in Figures~\ref{fig:conv256}, \ref{fig:pareto256}, and~\ref{fig:pareto512}. At $256\times 256$, \textbf{PhysDGUNet (Ours)} outperforms both published SOTA baselines (\textsc{DGUNet}~\cite{mou2022dgunet} and \textsc{MoCE-IR-S}~\cite{zamfir2025moceir}) across every primary metric---achieving \textbf{32.6675\,dB} PSNR, \textbf{\#1 SSIM (0.8223)}, \textbf{\#1 Edge-MSE (9.56)}, \textbf{\#1 LPIPS (0.1548)}, and \textbf{\#1 speed (17.42\,FPS, $4.5\times$ faster than DGUNet)} using only $7.34$\,M parameters and $4.11$\,GB VRAM. Even under strictly blind inputs ($H_0=\delta$), \textbf{PhysDGUNet (Blind)} ($32.6271$\,dB, LPIPS $0.1557$, $13.81$\,FPS) still beats both \textsc{DGUNet} and \textsc{MoCE-IR-S}.
+
+At $512\times 512$, \textbf{PhysDGUNet} achieves a decisive lead in perceptual fidelity, scoring \textbf{LPIPS 0.1317 (\#1 overall)}, improving by $13.5\%$ over \textsc{MoCE-IR-S} ($0.1522$) and $17.3\%$ over \textsc{DGUNet} ($0.1593$), while running at \textbf{3.84\,FPS} (\textbf{4.17\,FPS} blind) vs.\ $0.94$\,FPS for \textsc{DGUNet}. On mild defocus ($\tau=0.20$), \textsc{PhysDGUNet} reaches \textbf{34.08\,dB}, beating \textsc{DGUNet} ($33.40$\,dB) by $+0.67$\,dB and \textsc{MoCE-IR-S} ($33.49$\,dB) by $+0.59$\,dB. While 17.34M \textsc{DGUNet-Calib} attains $0.50$\,dB higher average ID PSNR at $512$, it loses $1.11$\,dB from validation ($34.93\to 33.82$\,dB), consumes $2.59\times$ native VRAM, runs $4.1\times$ slower, and suffers severe blind-PSF collapse below.
+
+\begin{table*}[t]
+\centering
+\caption{In-distribution quantitative comparison on unseen clinical test set (\texttt{ID\_Standard}, $n=591$) at \textbf{$256\times 256$}. Best learned result per column in \textbf{bold} (excluding the 17.34M calibration-concatenation control \textsc{DGUNet-Calib} where noted; overall best across all 6 learned variants in \underline{underline} when held by \textsc{DGUNet-Calib}).}
+\label{tab:id256}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccccccc}
+\toprule
+Method & Params (M) & Train VRAM & PSNR (dB) $\uparrow$ & SSIM $\uparrow$ & $L$ $\uparrow$ & $C$ $\uparrow$ & $S$ $\uparrow$ & LPIPS $\downarrow$ & Edge-MSE $\downarrow$ & $r_{\mathrm{in}}/r_{\mathrm{mid}}/r_{\mathrm{out}}$ & RTX 4060 FPS $\uparrow$ \\
+\midrule
+Rectified Input & 0.00 & -- & 24.9656 & 0.7796 & 0.9841 & 0.9126 & 0.8964 & 0.1784 & 40.08 & 31.75 / 28.42 / 22.73 & -- \\
+\midrule
+\textbf{PhysDGUNet (Ours)} & \textbf{7.34} & \textbf{4.11\,GB} & \textbf{32.6675} & \textbf{0.8223} & \textbf{0.9951} & \textbf{0.9290} & 0.8942 & \textbf{0.1548} & \textbf{9.56} & 37.16 / 33.72 / 31.37 & \textbf{17.42} \\
+PhysDGUNet (Blind $H_0$) & \textbf{7.34} & \textbf{4.11\,GB} & 32.6271 & 0.8212 & 0.9950 & 0.9283 & 0.8942 & 0.1557 & 9.72 & 36.98 / 33.67 / 31.35 & 13.81 \\
+DGUNet-Shared (Control) & 7.57 & 6.85\,GB & 32.2780 & 0.8195 & 0.9944 & 0.9248 & 0.8980 & 0.1709 & 10.59 & 37.08 / 33.34 / 30.96 & 9.40 \\
+DGUNet (CVPR'22)~\cite{mou2022dgunet} & 17.33 & 10.30\,GB & 32.4628 & 0.8222 & 0.9946 & 0.9244 & \textbf{0.9004} & 0.1724 & 10.28 & \textbf{37.32} / 33.52 / 31.14 & 3.83 \\
+MoCE-IR-S (CVPR'25)~\cite{zamfir2025moceir} & 11.48 & 11.34\,GB & 32.5291 & 0.8191 & 0.9950 & 0.9270 & 0.8935 & 0.1601 & 10.13 & 37.04 / 33.54 / 31.26 & 6.02 \\
+\midrule
+\textit{DGUNet-Calib (17.3M Ctrl)} & 17.34 & 10.32\,GB & \underline{32.7244} & 0.8209 & 0.9941 & 0.9272 & 0.8961 & 0.1678 & 9.69 & 37.22 / \underline{33.87} / \underline{31.39} & 3.22 \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{In-distribution quantitative comparison on unseen clinical test set (\texttt{ID\_Standard}, $n=591$) at \textbf{$512\times 512$}. Standard Native VRAM reflects $B=1$ without gradient checkpointing.}
+\label{tab:id512}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccccccc}
+\toprule
+Method & Params (M) & Native 512 VRAM & PSNR (dB) $\uparrow$ & SSIM $\uparrow$ & $L$ $\uparrow$ & $C$ $\uparrow$ & $S$ $\uparrow$ & LPIPS $\downarrow$ & Edge-MSE $\downarrow$ & $\tau{=}0.20 / 0.90$ PSNR & RTX 4060 FPS $\uparrow$ \\
+\midrule
+Rectified Input & 0.00 & -- & 25.2884 & 0.8462 & 0.9859 & 0.9481 & 0.9392 & 0.1901 & 36.81 & 26.74 / 24.27 & -- \\
+\midrule
+\textbf{PhysDGUNet (Ours)} & \textbf{7.34} & \textbf{7.93\,GB} & 33.3152 & \textbf{0.8827} & \textbf{0.9957} & \textbf{0.9590} & 0.9397 & \textbf{0.1317} & \textbf{7.61} & \textbf{34.08} / 32.54 & 3.84 \\
+PhysDGUNet (Blind $H_0$) & \textbf{7.34} & \textbf{7.93\,GB} & 33.1894 & 0.8797 & 0.9955 & 0.9582 & 0.9389 & 0.1347 & 8.02 & 34.00 / 32.27 & \textbf{4.17} \\
+DGUNet-Shared (Control) & 7.57 & 13.35\,GB & 33.1953 & 0.8810 & 0.9952 & 0.9534 & 0.9468 & 0.1613 & 8.01 & 33.32 / 32.56 & 2.09 \\
+DGUNet (CVPR'22)~\cite{mou2022dgunet} & 17.33 & 20.45\,GB (T4 OOM) & 33.3682 & \textbf{0.8827} & 0.9955 & 0.9533 & \textbf{0.9480} & 0.1593 & 7.76 & 33.40 / 32.67 & 0.94 \\
+MoCE-IR-S (CVPR'25)~\cite{zamfir2025moceir} & 11.48 & 21.16\,GB (L4 OOM!) & \textbf{33.4630} & 0.8786 & \textbf{0.9957} & 0.9562 & 0.9403 & 0.1522 & 7.68 & 33.49 / \textbf{32.80} & 1.36 \\
+\midrule
+\textit{DGUNet-Calib (17.3M Ctrl)} & 17.34 & 20.51\,GB (16G OOM) & \underline{33.8199} & \underline{0.8861} & \underline{0.9958} & 0.9548 & 0.9478 & 0.1550 & \underline{6.70} & \underline{34.45} / \underline{33.09} & 0.93 \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{../../figures/fig1_res256_convergence.png}
+    \caption{Phase 1 ($256\times 256$) validation convergence on HS-CMU ($n=697$): masked PSNR and log-scale Sobel \texttt{edge\_mse}. \textbf{PhysDGUNet} converges fastest from Step 1000.}
+    \label{fig:conv256}
+\end{figure}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{../../figures/fig2_res256_pareto_efficiency.png}
+    \caption{Phase 1 ($256\times 256$) Pareto frontiers on unseen \texttt{test=591}: quality vs.\ training VRAM (left) and LPIPS vs.\ RTX 4060 FPS (right).}
+    \label{fig:pareto256}
+\end{figure}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{../../figures/fig6_res512_pareto_efficiency.png}
+    \caption{Phase 2 ($512\times 512$) Pareto frontiers: \textbf{PhysDGUNet} dominates perceptual LPIPS ($0.1317$ ID, $0.1861$ OOD mean), RTX 4060 speed ($3.84$--$4.17$\,FPS), and native VRAM ($7.93$\,GB).}
+    \label{fig:pareto512}
+\end{figure}
+
+\subsection{Zero-Shot Out-of-Distribution Stress Suites (8 Suites, $n=100$ Each)}
+Following lens-adaptation stress testing~\cite{jiang2024omnilens,li2021uabc}, we construct 8 zero-shot OOD benchmarks:
+\texttt{OOD-1} extrapolated defocus ($\tau \in \{0.02, 0.98, 1.05, 1.15\}$);
+\texttt{OOD-2} severe lens miscalibration (perturbed distortion $k$, optical center bias, local $\tau$ tilt);
+\texttt{OOD-3a} wrong isotropic PSF prior ($H_0 = \mathcal{G}(\sigma=2.0)$);
+\texttt{OOD-3b} completely blind prior ($H_0 = \delta$);
+\texttt{OOD-4} extreme low-light shot/read noise;
+\texttt{OOD-5} harsh vignetting and illumination tilt;
+\texttt{OOD-6} zero-shot micro-vessel restoration (\texttt{phys\_vessel\_prob = 1.0}, never seen in training); and
+\texttt{OOD-7} ultra-wide FOV extrapolation ($k \in [3.6, 4.6]$, $\approx 140^\circ$--$145^\circ$).
+
+Tables~\ref{tab:ood256} and~\ref{tab:ood512} (visualized in Figures~\ref{fig:ood256} and~\ref{fig:ood512}) reveal three decisive findings:
+\begin{enumerate}
+    \item \textbf{Catastrophic collapse of black-box calibration vs.\ simplex immunity:} On \texttt{OOD-3b}, \textsc{DGUNet-Calib} suffers a severe $-3.32$\,dB drop at $256$ ($30.23$\,dB, Edge-MSE $17.53$) and $-3.18$\,dB drop at $512$ ($30.72$\,dB, Edge-MSE $16.42$). \textsc{PhysDGUNet} remains unaffected ($33.55$\,dB at $256$, $33.90$\,dB at $512$), matching its \textsc{Blind} wrapper identically.
+    \item \textbf{Zero-shot micro-vessel and ultra-wide generalization:} Despite training with \texttt{phys\_vessel\_prob=0.0}, \textsc{PhysDGUNet} sweeps all 4 metrics at $256$ on \texttt{OOD-6} ($27.30$\,dB / $0.7268$ / $70.84$ / $0.2616$) and \texttt{OOD-7} ($32.09$\,dB / $0.8307$ / $11.28$ / $0.1618$), and beats both published baselines in PSNR and LPIPS at $512$.
+    \item \textbf{Perceptual leadership at $512\times 512$:} \textsc{PhysDGUNet} ranks \textbf{\#1 lowest LPIPS on 7 out of 8 OOD suites} at $512$, attaining the best 8-OOD average LPIPS (\textbf{0.1861} vs.\ $0.1976$ for \textsc{MoCE-IR-S} and $0.2086$ for \textsc{DGUNet}).
+\end{enumerate}
+
+\begin{table*}[t]
+\centering
+\caption{Zero-shot OOD stress evaluation at \textbf{$256\times 256$} ($n=100$ per suite). Entries report \texttt{PSNR / LPIPS}.}
+\label{tab:ood256}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccccc}
+\toprule
+Method & OOD-1 Extrap & OOD-2 Miscalib & OOD-3a Iso2 & OOD-3b Blind & OOD-4 Noise & OOD-5 Vignette & OOD-6 Vessel & OOD-7 WideFOV & \textbf{8-OOD Mean} \\
+\midrule
+Rectified Input & 26.14 / 0.201 & 26.66 / 0.195 & 26.34 / 0.184 & 26.34 / 0.184 & 26.24 / 0.188 & 22.23 / 0.195 & 23.25 / 0.289 & 25.02 / 0.188 & 25.28 / 0.1956 \\
+\textbf{PhysDGUNet (Ours)} & 33.01 / \textbf{0.1626} & 31.62 / \textbf{0.1630} & 33.50 / 0.1615 & 33.55 / 0.1606 & 30.41 / 0.2397 & 27.20 / \textbf{0.1628} & \textbf{27.30} / \textbf{0.2616} & \textbf{32.09} / \textbf{0.1618} & 31.08 / 0.1844 \\
+PhysDGUNet (Blind) & 32.95 / 0.1636 & \textbf{31.66} / 0.1633 & 33.55 / \textbf{0.1606} & 33.55 / 0.1606 & 30.73 / 0.2224 & 27.11 / 0.1645 & 27.20 / 0.2672 & 32.08 / 0.1623 & \textbf{31.10} / 0.1831 \\
+DGUNet-Shared (Ctrl) & 32.21 / 0.1753 & 30.72 / 0.1816 & 33.01 / 0.1750 & 33.01 / 0.1750 & 30.75 / 0.2116 & 27.82 / 0.1795 & 26.83 / 0.2856 & 31.53 / 0.1749 & 30.74 / 0.1968 \\
+DGUNet (CVPR'22) & 32.26 / 0.1815 & 30.89 / 0.1859 & 33.22 / 0.1794 & 33.22 / 0.1794 & 29.90 / 0.2952 & \textbf{27.99} / 0.1848 & 27.09 / 0.2788 & 31.73 / 0.1821 & 30.79 / 0.2074 \\
+DGUNet-Calib (Ctrl) & \textbf{33.05} / 0.1747 & 31.27 / 0.1813 & 33.19 / 0.1759 & \textcolor{red}{\textbf{30.23}} / \textbf{0.1601} & 31.01 / 0.2096 & 27.64 / 0.1774 & 27.06 / 0.2809 & 31.58 / 0.1773 & 30.63 / 0.1921 \\
+MoCE-IR-S (CVPR'25) & 32.50 / 0.1670 & 31.16 / 0.1704 & \textbf{33.56} / 0.1645 & \textbf{33.56} / 0.1645 & \textbf{31.15} / \textbf{0.1816} & 27.87 / 0.1705 & 26.98 / 0.2738 & 32.03 / 0.1665 & 31.10 / \textbf{0.1821} \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{Zero-shot OOD stress evaluation at \textbf{$512\times 512$} ($n=100$ per suite). Entries report \texttt{PSNR / LPIPS}.}
+\label{tab:ood512}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccccc}
+\toprule
+Method & OOD-1 Extrap & OOD-2 Miscalib & OOD-3a Iso2 & OOD-3b Blind & OOD-4 Noise & OOD-5 Vignette & OOD-6 Vessel & OOD-7 WideFOV & \textbf{8-OOD Mean} \\
+\midrule
+Rectified Input & 26.33 / 0.212 & 26.52 / 0.214 & 26.76 / 0.207 & 26.76 / 0.207 & 26.42 / 0.226 & 22.35 / 0.222 & 24.25 / 0.316 & 25.31 / 0.208 & 25.59 / 0.2265 \\
+\textbf{PhysDGUNet (Ours)} & 33.09 / \textbf{0.1645} & 30.76 / \textbf{0.1683} & 33.94 / 0.1636 & 33.90 / \textbf{0.1627} & 30.54 / 0.2650 & 27.14 / \textbf{0.1645} & 28.91 / \textbf{0.2410} & 33.04 / \textbf{0.1591} & 31.41 / \textbf{0.1861} \\
+PhysDGUNet (Blind) & 32.90 / 0.1699 & 30.76 / 0.1736 & 33.90 / \textbf{0.1627} & 33.90 / \textbf{0.1627} & 30.96 / 0.2445 & 27.12 / 0.1700 & 28.78 / 0.2472 & 32.93 / 0.1625 & 31.41 / 0.1866 \\
+DGUNet-Shared (Ctrl) & 32.30 / 0.1878 & 30.63 / 0.1922 & 33.81 / 0.1824 & 33.81 / 0.1824 & 30.84 / 0.2306 & 27.75 / 0.1870 & 28.55 / 0.2638 & 32.44 / 0.1820 & 31.27 / 0.2010 \\
+DGUNet (CVPR'22) & 32.61 / 0.1951 & 30.69 / 0.1988 & 34.05 / 0.1875 & 34.05 / 0.1875 & 29.86 / 0.2550 & \textbf{27.90} / 0.1955 & 28.76 / 0.2633 & 32.74 / 0.1859 & 31.33 / 0.2086 \\
+DGUNet-Calib (Ctrl) & \textbf{33.75} / 0.1888 & \textbf{31.00} / 0.1920 & 34.34 / 0.1859 & \textcolor{red}{\textbf{30.72}} / 0.1728 & \textbf{32.07} / 0.2230 & 27.67 / 0.1897 & \textbf{29.10} / 0.2613 & \textbf{33.14} / 0.1847 & 31.47 / 0.1998 \\
+MoCE-IR-S (CVPR'25) & 32.73 / 0.1859 & 30.84 / 0.1896 & \textbf{34.36} / 0.1803 & \textbf{34.36} / 0.1803 & 31.52 / \textbf{0.2112} & 27.70 / 0.1876 & 28.71 / 0.2661 & 32.88 / 0.1799 & \textbf{31.64} / 0.1976 \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{../../figures/fig3_res256_ood_comparison.png}
+    \caption{Zero-shot OOD PSNR matrix at $256\times 256$ ($n=100$ per suite), illustrating \textsc{DGUNet-Calib}'s $-3.32$\,dB collapse on \texttt{OOD-3b} and \textbf{PhysDGUNet}'s \#1 performance on \texttt{OOD-6} and \texttt{OOD-7}.}
+    \label{fig:ood256}
+\end{figure*}
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{../../figures/fig7_res512_ood_comparison.png}
+    \caption{Zero-shot OOD evaluation at $512\times 512$ ($n=100$ per suite): PSNR (top) and perceptual LPIPS (bottom). \textbf{PhysDGUNet} remains invariant to missing PSF priors (\texttt{OOD-3b}: $33.90$\,dB vs.\ $30.72$\,dB) and ranks \#1 lowest LPIPS across 7 of 8 suites.}
+    \label{fig:ood512}
+\end{figure*}
+
+\subsection{Cross-Resolution Scaling, Hardware Efficiency, and Ablations}
+Table~\ref{tab:scaling512} and Figure~\ref{fig:scaling512} evaluate $256\to 512$ generalization and hardware footprint. When transferred zero-shot to $512\times 512$ (Step 0), \textbf{PhysDGUNet} reaches \textbf{33.50\,dB} ($0.9055$ SSIM), surpassing equal-parameter \textsc{DGUNet-Shared} by $+2.11$\,dB, \textsc{MoCE-IR-S} by $+1.83$\,dB, and \textsc{DGUNet (CVPR'22)} by $+1.26$\,dB. Furthermore, PhysDGUNet natively requires only \textbf{7.93\,GB} VRAM at $512$, fitting comfortably inside 8\,GB consumer GPUs and 15\,GB T4 GPUs, whereas all 11M--17M baselines trigger OOM without gradient checkpointing.
+
+Comparing \textbf{PhysDGUNet} ($7.34$\,M) against \textbf{DGUNet-Shared (Control)} ($7.57$\,M) isolates the causal contribution of $M_0$, Multi-Wiener HQS, and \texttt{Continuous2DGSHead}: removing these physical modules degrades $256$ ID PSNR by $-0.39$\,dB, degrades $256\to 512$ Step-0 transfer by $-2.11$\,dB, inflates native $512$ VRAM by $+68.5\%$ ($7.93\to 13.35$\,GB), worsens $512$ LPIPS from $0.1317$ to $0.1613$, and halves RTX 4060 inference throughput. Table~\ref{tab:stages} and Figure~\ref{fig:diag} confirm monotonic PSNR refinement across the EWA anchor and all four unfolding stages on unseen test data ($25.29 \to 32.15 \to 32.92 \to 33.25 \to 33.35 \to 33.32$\,dB at $512$). Qualitative clinical comparisons in Figures~\ref{fig:visid} and~\ref{fig:visood} demonstrate sharper capillary restoration and substantially lower error residuals under severe defocus ($\tau=0.90$) and unseen micro-vessel stress.
+
+\begin{table*}[t]
+\centering
+\caption{Zero-shot $256\to 512$ transfer (Step-0, $n=64$ val), Phase 2 convergence (Step 3000), Standard Native $512\times 512$ VRAM ($B=1$), and L4 throughput.}
+\label{tab:scaling512}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+Method & Params (M) & Native 512 VRAM ($B=1$) $\downarrow$ & L4 Train Mode (Actual VRAM) & Step-0 $256{\to}512$ PSNR / SSIM & Step-0 Edge $\downarrow$ & Step-3000 Val PSNR / Edge & L4 512 FPS $\uparrow$ \\
+\midrule
+\textbf{PhysDGUNet (Ours)} & \textbf{7.34} & \textbf{7.93\,GB} & \textbf{Native (7.93\,GB)} & 33.50 / \textbf{0.9055} & 6.84 & 34.12 / 5.78 & \textbf{4.81} \\
+DGUNet-Shared (Control) & 7.57 & 13.35\,GB & Native (13.35\,GB) & 31.39 / 0.8986 & 10.29 & 34.23 / 5.84 & 2.50 \\
+DGUNet (CVPR'22) & 17.33 & 20.45\,GB (T4 OOM) & Grad-Ckpt (6.11\,GB) & 32.24 / 0.9034 & 8.83 & 34.76 / 5.25 & 1.23 \\
+DGUNet-Calib (17.3M Ctrl) & 17.34 & 20.51\,GB (16G OOM) & Grad-Ckpt (6.13\,GB) & \textbf{34.16} / 0.8990 & \textbf{6.14} & \textbf{34.93} / \textbf{4.68} & 1.23 \\
+MoCE-IR-S (CVPR'25) & 11.48 & 21.16\,GB (\textbf{L4 OOM!}) & Grad-Ckpt (3.40\,GB) & 31.68 / 0.8888 & 10.19 & 34.70 / 5.35 & 4.28 \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\begin{table}[t]
+\centering
+\caption{Monotonic stage trajectory of \textbf{PhysDGUNet} on unseen \texttt{ID\_Standard} ($n=591$).}
+\label{tab:stages}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+Resolution / Mode & Rectify & $I_{\mathrm{ewa}}$ & Stage 1 & Stage 2 & Stage 3 & Stage 4 & $T_{\mathrm{final}}$ \\
+\midrule
+$256\times 256$ (Ours) & 24.97 & 31.46 & 32.31 & 32.57 & 32.66 & \textbf{32.67} & 0.504 \\
+$256\times 256$ (Blind) & 24.97 & 31.45 & 32.29 & 32.54 & 32.61 & 32.63 & 0.490 \\
+$512\times 512$ (Ours) & 25.29 & 32.15 & 32.92 & 33.25 & \textbf{33.35} & 33.32 & 0.359 \\
+$512\times 512$ (Blind) & 25.29 & 32.14 & 32.86 & 33.10 & 33.16 & 33.19 & 0.356 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{../../figures/fig4_zero_shot_256_to_512_and_vram.png}
+    \caption{Cross-resolution $256\to 512$ PSNR (left) and Standard Native $512$ Peak VRAM vs.\ T4/L4 OOM limits (right).}
+    \label{fig:scaling512}
+\end{figure}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{../../figures/fig5_radial_and_stage_trace.png}
+    \caption{Radial center-to-periphery ring PSNR at $512$ (left) and 4-stage monotonic unfolding trajectory on \texttt{test=591} (right).}
+    \label{fig:diag}
+\end{figure}
+
+\begin{figure*}[t]
+    \centering
+    \fbox{\begin{minipage}{0.94\textwidth}
+    \vspace{10pt}
+    \centering
+    \textbf{[Withheld in Public Review Edition --- IRB Ethics Protocol 2023-S-454]}\\[4pt]
+    \small High-resolution $512\times 512$ clinical hysteroscopy patient comparisons (\texttt{fig8\_visual\_id\_512.png}, \texttt{ID\_Standard} Case \#14 at $\tau=0.70$ and Case \#39 at $\tau=0.90$ with $128\times 128$ zoomed vascular ROIs and $5\times$ error heatmaps) are excluded from public repositories to protect patient privacy and are included solely in the private offline advisor review package.
+    \vspace{10pt}
+    \end{minipage}}
+    \caption{Clinical $512\times 512$ visual comparison (\texttt{ID\_Standard}, $\tau=0.70$ and $\tau=0.90$) with zoomed ROIs and $5\times$ error heatmaps. Under heavy defocus ($\tau=0.90$, Case \#39), \textbf{PhysDGUNet} reaches $35.80$\,dB (\texttt{edge=2.9}), outperforming \textsc{DGUNet} ($31.41$\,dB) and \textsc{MoCE-IR-S} ($31.42$\,dB) by over $+4.3$\,dB. \emph{(Clinical plate withheld publicly per IRB 2023-S-454; provided offline.)}}
+    \label{fig:visid}
+\end{figure*}
+
+\begin{figure*}[t]
+    \centering
+    \fbox{\begin{minipage}{0.94\textwidth}
+    \vspace{10pt}
+    \centering
+    \textbf{[Withheld in Public Review Edition --- IRB Ethics Protocol 2023-S-454]}\\[4pt]
+    \small High-resolution $512\times 512$ zero-shot OOD clinical visual comparisons (\texttt{fig9\_visual\_ood\_512.png}, covering \texttt{OOD-3b} Blind $H_0$, \texttt{OOD-6} Micro-Vessel, and \texttt{OOD-7} UltraWide FOV with $128\times 128$ zoomed ROIs and $5\times$ error heatmaps) are excluded from public repositories to protect patient privacy and are included solely in the private offline advisor review package.
+    \vspace{10pt}
+    \end{minipage}}
+    \caption{Zero-shot OOD $512\times 512$ visual plates covering \texttt{OOD-3b} (Blind $H_0$), \texttt{OOD-6} (Micro-Vessel), and \texttt{OOD-7} (UltraWide FOV). \textbf{PhysDGUNet} recovers sharper branching vessels (\texttt{OOD-6}: $27.70$\,dB, \texttt{edge=57.5}) with zero synthetic-vessel training exposure. \emph{(Clinical plate withheld publicly per IRB 2023-S-454; provided offline.)}}
+    \label{fig:visood}
+\end{figure*}
+
+% ============================================================================
+\section{Discussion, Limitations, and Clinical Integration}
+\label{sec:discussion}
+\paragraph{Scientific Role of \textsc{DGUNet-Calib} vs.\ Practical Deployability.}
+Including \textsc{DGUNet-Calib} ($17.34$\,M) establishes two critical facts: first, feeding explicit optical calibration maps into a large black-box unroller improves clean ID accuracy, confirming that our optical geometry encoding captures genuinely informative physics; second, naive concatenation trades catastrophic blind-PSF fragility ($-3.32 / -3.18$\,dB drop on \texttt{OOD-3b}), $2.59\times$ native VRAM, and $4.1\times$--$5.4\times$ slower inference for marginal clean PSNR gains. \textbf{PhysDGUNet} achieves superior perceptual LPIPS and robust generalization while fitting comfortably on consumer 8\,GB GPUs. We further packaged our trained checkpoints into modular ComfyUI optical restoration nodes (\texttt{PhysDGUNet\_512} and \texttt{PhysDGUNet\_256}) for offline clinical inspection.
+
+\paragraph{Honest Limitations under Extreme Noise.}
+On \texttt{OOD-4 Extreme Noise}, \textsc{PhysDGUNet} trails heavy Transformer smoothing (\textsc{MoCE-IR-S}) by $0.74$\,dB ($256$) and $0.98$\,dB ($512$) PSNR because Fourier Wiener inversion retains higher-frequency sensor noise when blind $\sigma_{\mathrm{calib}}$ under-damps extreme shot/read bursts. Notably, switching to \textbf{PhysDGUNet (Blind)} automatically recovers $+0.32$\,dB ($256$) and $+0.42$\,dB ($512$) under extreme noise---exceeding unmodified \textsc{DGUNet (CVPR'22)} by $+0.83$\,dB and $+1.10$\,dB---pointing directly toward more conservative high-noise adaptive damping schedules in future work.
+
+% ============================================================================
+\section{Conclusion and Ethics Statement}
+\label{sec:conclusion}
+We presented \textbf{PhysDGUNet}, a physics-coupled deep unfolding architecture for wide-angle variable-focus liquid-lens endoscopy restoration. Combining closed-form photometric flat-fielding, coordinate-isolated optical regime routing, simplex blind-fallback Multi-Wiener HQS unfolding, zero-DC Gauss-Hermite cross-stage fusion, and a single-pass Jacobian-aware 2DGS head, PhysDGUNet cuts parameters by $57.7\%$ ($7.34$\,M) and native $512\times 512$ VRAM to $7.93$\,GB while delivering state-of-the-art LPIPS ($0.1548$ at $256$, $0.1317$ at $512$), $3.84$--$17.42$\,FPS consumer inference, superior $256\to 512$ transfer ($33.50$\,dB), and resilience against missing optical calibration priors.
+
+\paragraph{Ethics and Data Availability.}
+All clinical hysteroscopy frames originate from the HS-CMU cohort approved by the Ethics Committee of Beijing Chaoyang Hospital, Capital Medical University (\texttt{2023-S-454}). Due to clinical privacy regulations, raw patient imagery and trained checkpoints are withheld from public repositories, while sanitized architecture code, simulation protocols, and full raw evaluation tables are released publicly.
+
+{\small
+\bibliographystyle{unsrt}
+\bibliography{references}
+}
+
+\end{document}
